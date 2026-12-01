@@ -1,6 +1,8 @@
 import io
+import os
 import gspread
 import pandas as pd
+import streamlit as st
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
@@ -14,7 +16,14 @@ SCOPES = [
 COLUNAS_BASE = ["data", "descricao", "id_operacao", "categoria", "tipo", "valor", "valor_abs", "saldo", "mes_ano"]
 
 def get_credentials():
-    return Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
+    # Lê do cofre seguro do Streamlit Cloud se disponível; caso contrário, lê do arquivo local
+    if "gcp_service_account" in st.secrets:
+        info = dict(st.secrets["gcp_service_account"])
+        return Credentials.from_service_account_info(info, scopes=SCOPES)
+    elif os.path.exists("credentials.json"):
+        return Credentials.from_service_account_file("credentials.json", scopes=SCOPES)
+    else:
+        raise FileNotFoundError("Credenciais do Google não encontradas nos Secrets nem em credentials.json.")
 
 def conectar_planilha(nome_planilha="Base_Consolidada_Familia"):
     creds = get_credentials()
@@ -49,7 +58,6 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
     creds = get_credentials()
     drive_service = build("drive", "v3", credentials=creds)
 
-    # Localiza a pasta 01_Extratos_Brutos compartilhada com a conta de serviço
     res_pastas = drive_service.files().list(
         q=f"name = '{nome_subpasta}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
         fields="files(id, name)"
@@ -60,7 +68,6 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
 
     pasta_id = pastas[0]["id"]
 
-    # Lista todos os PDFs dentro de 01_Extratos_Brutos
     res_arquivos = drive_service.files().list(
         q=f"'{pasta_id}' in parents and mimeType = 'application/pdf' and trashed = false",
         fields="files(id, name)"
@@ -84,7 +91,6 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
 
     if dfs_novos:
         df_extraido = pd.concat(dfs_novos, ignore_index=True)
-        # Mantém categorias já editadas manualmente na planilha para IDs existentes
         if not df_atual.empty:
             ids_existentes = set(df_atual["id_operacao"])
             df_realmente_novo = df_extraido[~df_extraido["id_operacao"].isin(ids_existentes)]
@@ -97,4 +103,3 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
         return df_final
 
     return df_atual
-  
