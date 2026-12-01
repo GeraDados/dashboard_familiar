@@ -62,7 +62,7 @@ def converter_valor_br(valor_str: str) -> float:
     return float(limpo)
 
 def carregar_extrato_mp(arquivo) -> pd.DataFrame:
-    """Extrai movimentações usando as coordenadas visuais (colunas X/Y) do PDF do Mercado Pago."""
+    """Calibra automaticamente as posições X dos cabeçalhos da tabela em cada página do PDF."""
     registros = []
 
     with pdfplumber.open(arquivo) as pdf:
@@ -71,37 +71,53 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
             if not palavras:
                 continue
 
-            # Identifica a linha Y do cabeçalho da tabela ("Data", "Descrição", "Valor")
-            y_inicio_tabela = 0
+            # 1. Localiza dinamicamente a linha de cabeçalho da tabela (Data | Descrição | ID | Valor | Saldo)
+            y_cabecalho = None
+            x_desc, x_id, x_valor, x_saldo = 90, 210, 290, 355  # valores padrão de segurança
+
             for p in palavras:
-                if p["text"] == "Descrição" and p["x0"] < 200:
-                    y_inicio_tabela = p["bottom"] + 2
+                if p["text"] == "Descrição":
+                    y_cabecalho = p["top"]
+                    x_desc = p["x0"] - 5
                     break
 
-            # Agrupa palavras em linhas visuais (tolerância de 3 pontos verticais)
+            if y_cabecalho is not None:
+                for p in palavras:
+                    if abs(p["top"] - y_cabecalho) <= 4:
+                        if p["text"] == "ID":
+                            x_id = p["x0"] - 5
+                        elif p["text"] == "Valor":
+                            x_valor = p["x0"] - 10
+                        elif p["text"] == "Saldo":
+                            x_saldo = p["x0"] - 10
+                y_inicio = y_cabecalho + 6
+            else:
+                y_inicio = 165
+
+            # 2. Agrupa palavras abaixo do cabeçalho em linhas visuais
             linhas_visuais = []
             for p in sorted(palavras, key=lambda w: (round(w["top"] / 3), w["x0"])):
-                if p["top"] <= y_inicio_tabela:
+                if p["top"] <= y_inicio:
                     continue
                 if not linhas_visuais or abs(p["top"] - linhas_visuais[-1]["top"]) > 3.5:
                     linhas_visuais.append({"top": p["top"], "itens": [p]})
                 else:
                     linhas_visuais[-1]["itens"].append(p)
 
-            # Separa o conteúdo de cada linha visual pelas 5 colunas do extrato
+            # 3. Classifica cada palavra na coluna exata usando os limites calibrados
             linhas_estruturadas = []
             for lv in linhas_visuais:
                 cols = {"data": [], "desc": [], "id": [], "valor": [], "saldo": []}
                 for w in sorted(lv["itens"], key=lambda x: x["x0"]):
                     x = w["x0"]
                     txt = w["text"]
-                    if x < 95:
+                    if x < x_desc:
                         cols["data"].append(txt)
-                    elif x < 310:
+                    elif x < x_id:
                         cols["desc"].append(txt)
-                    elif x < 415:
+                    elif x < x_valor:
                         cols["id"].append(txt)
-                    elif x < 505:
+                    elif x < x_saldo:
                         cols["valor"].append(txt)
                     else:
                         cols["saldo"].append(txt)
@@ -112,7 +128,6 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
                 val_str = "".join(cols["valor"]).strip()
                 sal_str = "".join(cols["saldo"]).strip()
 
-                # Ignora numeração de página no rodapé (ex: "1/18") ou resumo do saldo final
                 if re.match(r"^\d+/\d+$", data_str) or "Saldo final:" in desc_str or "Saldo final:" in data_str:
                     continue
 
@@ -124,11 +139,9 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
                     "saldo": sal_str
                 })
 
-            # Cada transação é ancorada pela linha que contém o ID da operação e o Valor
-            transacoes_pagina = []
+            # 4. Reconstrói cada transação ancorada pelo ID da operação e Valor
             for idx, item in enumerate(linhas_estruturadas):
                 if len(item["id"]) >= 10 and "R$" in item["valor"]:
-                    # Busca a data na própria linha ou na linha imediatamente acima/abaixo
                     data_encontrada = item["data"]
                     if not re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
                         for offset in (-1, 1, -2):
@@ -137,7 +150,6 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
                                 data_encontrada = linhas_estruturadas[viz]["data"]
                                 break
 
-                    # Coleta trechos da descrição que quebraram 1 linha acima ou 1 linha abaixo (sem ID próprio)
                     partes_desc = []
                     if idx - 1 >= 0 and not linhas_estruturadas[idx - 1]["id"] and linhas_estruturadas[idx - 1]["desc"]:
                         partes_desc.append(linhas_estruturadas[idx - 1]["desc"])
@@ -150,7 +162,7 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
 
                     if re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
                         try:
-                            transacoes_pagina.append({
+                            registros.append({
                                 "data": pd.to_datetime(data_encontrada, format="%d-%m-%Y"),
                                 "descricao": desc_completa,
                                 "id_operacao": item["id"],
@@ -159,8 +171,6 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
                             })
                         except Exception:
                             continue
-
-            registros.extend(transacoes_pagina)
 
     df = pd.DataFrame(registros)
     if df.empty:
