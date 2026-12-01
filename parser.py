@@ -58,58 +58,109 @@ def categorizar_transacao(descricao: str) -> str:
     return "Outros"
 
 def converter_valor_br(valor_str: str) -> float:
-    limpo = str(valor_str).replace("R$", "").replace(".", "").replace(",", ".").strip()
+    limpo = str(valor_str).replace("R$", "").replace(" ", "").replace(".", "").replace(",", ".").strip()
     return float(limpo)
 
 def carregar_extrato_mp(arquivo) -> pd.DataFrame:
-    """Lê os PDFs do Mercado Pago extraindo as tabelas estruturadas (ou texto como fallback)."""
+    """Extrai movimentações usando as coordenadas visuais (colunas X/Y) do PDF do Mercado Pago."""
     registros = []
 
     with pdfplumber.open(arquivo) as pdf:
-        # 1ª Tentativa: Extração tabular direta (5 colunas: Data, Descrição, ID, Valor, Saldo)
         for pagina in pdf.pages:
-            tabelas = pagina.extract_tables() or []
-            for tabela in tabelas:
-                for linha in tabela:
-                    if not linha or len(linha) < 5:
-                        continue
-                    data_cel = str(linha[0] or "").strip()
-                    if re.match(r"^\d{2}-\d{2}-\d{4}$", data_cel):
-                        desc_cel = re.sub(r"\s+", " ", str(linha[1] or "")).strip()
-                        id_cel = re.sub(r"\D", "", str(linha[2] or ""))
-                        valor_cel = str(linha[3] or "").strip()
-                        saldo_cel = str(linha[4] or "").strip()
+            palavras = pagina.extract_words(keep_blank_chars=False)
+            if not palavras:
+                continue
+
+            # Identifica a linha Y do cabeçalho da tabela ("Data", "Descrição", "Valor")
+            y_inicio_tabela = 0
+            for p in palavras:
+                if p["text"] == "Descrição" and p["x0"] < 200:
+                    y_inicio_tabela = p["bottom"] + 2
+                    break
+
+            # Agrupa palavras em linhas visuais (tolerância de 3 pontos verticais)
+            linhas_visuais = []
+            for p in sorted(palavras, key=lambda w: (round(w["top"] / 3), w["x0"])):
+                if p["top"] <= y_inicio_tabela:
+                    continue
+                if not linhas_visuais or abs(p["top"] - linhas_visuais[-1]["top"]) > 3.5:
+                    linhas_visuais.append({"top": p["top"], "itens": [p]})
+                else:
+                    linhas_visuais[-1]["itens"].append(p)
+
+            # Separa o conteúdo de cada linha visual pelas 5 colunas do extrato
+            linhas_estruturadas = []
+            for lv in linhas_visuais:
+                cols = {"data": [], "desc": [], "id": [], "valor": [], "saldo": []}
+                for w in sorted(lv["itens"], key=lambda x: x["x0"]):
+                    x = w["x0"]
+                    txt = w["text"]
+                    if x < 95:
+                        cols["data"].append(txt)
+                    elif x < 310:
+                        cols["desc"].append(txt)
+                    elif x < 415:
+                        cols["id"].append(txt)
+                    elif x < 505:
+                        cols["valor"].append(txt)
+                    else:
+                        cols["saldo"].append(txt)
+
+                data_str = " ".join(cols["data"]).strip()
+                desc_str = " ".join(cols["desc"]).strip()
+                id_str = re.sub(r"\D", "", "".join(cols["id"]))
+                val_str = "".join(cols["valor"]).strip()
+                sal_str = "".join(cols["saldo"]).strip()
+
+                # Ignora numeração de página no rodapé (ex: "1/18") ou resumo do saldo final
+                if re.match(r"^\d+/\d+$", data_str) or "Saldo final:" in desc_str or "Saldo final:" in data_str:
+                    continue
+
+                linhas_estruturadas.append({
+                    "data": data_str,
+                    "desc": desc_str,
+                    "id": id_str,
+                    "valor": val_str,
+                    "saldo": sal_str
+                })
+
+            # Cada transação é ancorada pela linha que contém o ID da operação e o Valor
+            transacoes_pagina = []
+            for idx, item in enumerate(linhas_estruturadas):
+                if len(item["id"]) >= 10 and "R$" in item["valor"]:
+                    # Busca a data na própria linha ou na linha imediatamente acima/abaixo
+                    data_encontrada = item["data"]
+                    if not re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
+                        for offset in (-1, 1, -2):
+                            viz = idx + offset
+                            if 0 <= viz < len(linhas_estruturadas) and re.match(r"^\d{2}-\d{2}-\d{4}$", linhas_estruturadas[viz]["data"]):
+                                data_encontrada = linhas_estruturadas[viz]["data"]
+                                break
+
+                    # Coleta trechos da descrição que quebraram 1 linha acima ou 1 linha abaixo (sem ID próprio)
+                    partes_desc = []
+                    if idx - 1 >= 0 and not linhas_estruturadas[idx - 1]["id"] and linhas_estruturadas[idx - 1]["desc"]:
+                        partes_desc.append(linhas_estruturadas[idx - 1]["desc"])
+                    if item["desc"]:
+                        partes_desc.append(item["desc"])
+                    if idx + 1 < len(linhas_estruturadas) and not linhas_estruturadas[idx + 1]["id"] and linhas_estruturadas[idx + 1]["desc"]:
+                        partes_desc.append(linhas_estruturadas[idx + 1]["desc"])
+
+                    desc_completa = re.sub(r"\s+", " ", " ".join(partes_desc)).strip()
+
+                    if re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
                         try:
-                            registros.append({
-                                "data": pd.to_datetime(data_cel, format="%d-%m-%Y"),
-                                "descricao": desc_cel,
-                                "id_operacao": id_cel,
-                                "valor": converter_valor_br(valor_cel),
-                                "saldo": converter_valor_br(saldo_cel)
+                            transacoes_pagina.append({
+                                "data": pd.to_datetime(data_encontrada, format="%d-%m-%Y"),
+                                "descricao": desc_completa,
+                                "id_operacao": item["id"],
+                                "valor": converter_valor_br(item["valor"]),
+                                "saldo": converter_valor_br(item["saldo"]) if "R$" in item["saldo"] else 0.0
                             })
                         except Exception:
                             continue
 
-        # 2ª Tentativa (Fallback): Caso o PDF não tenha bordas de tabela detectáveis, usa texto corrido
-        if not registros:
-            arquivo.seek(0)
-            texto_linhas = []
-            for pagina in pdf.pages:
-                t = pagina.extract_text(layout=False) or ""
-                texto_linhas.extend(t.split("\n"))
-            bloco = " ".join(texto_linhas)
-            padrao = re.compile(
-                r"(\d{2}-\d{2}-\d{4})\s+(.*?)\s+(\d{10,16})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)"
-            )
-            for m in padrao.finditer(bloco):
-                data_str, desc, id_op, val_str, sal_str = m.groups()
-                registros.append({
-                    "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
-                    "descricao": re.sub(r"\s+", " ", desc).strip(),
-                    "id_operacao": id_op,
-                    "valor": converter_valor_br(val_str),
-                    "saldo": converter_valor_br(sal_str)
-                })
+            registros.extend(transacoes_pagina)
 
     df = pd.DataFrame(registros)
     if df.empty:
