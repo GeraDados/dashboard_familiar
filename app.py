@@ -40,7 +40,7 @@ with st.sidebar:
                         _, done = dl.next_chunk()
                     fh.seek(0)
                     with pdfplumber.open(fh) as pdf:
-                        palavras = pdf.pages[0].extract_words()[:35]
+                        palavras = pdf.pages[0].extract_words()[35:85]
                         st.code("\n".join([f"x={round(w['x0'])} | y={round(w['top'])} | {w['text']}" for w in palavras]))
                 else:
                     st.success(f"Base atualizada! {len(df_sinc)} transações consolidadas.")
