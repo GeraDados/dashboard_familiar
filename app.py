@@ -21,11 +21,32 @@ with st.sidebar:
     if st.button("🔄 Sincronizar PDFs do Drive", use_container_width=True):
         with st.spinner("Lendo extratos em 01_Extratos_Brutos..."):
             try:
-                st.session_state.df_base = sincronizar_pdfs_do_drive()
-                st.success("Base atualizada com sucesso!")
+                df_sinc = sincronizar_pdfs_do_drive()
+                st.session_state.df_base = df_sinc
+                if df_sinc.empty:
+                    st.warning("0 transações extraídas. Veja o diagnóstico abaixo:")
+                    # Diagnóstico rápido das coordenadas do primeiro PDF
+                    import pdfplumber, io
+                    from googleapiclient.discovery import build
+                    from googleapiclient.http import MediaIoBaseDownload
+                    from drive_sync import get_credentials
+                    svc = build("drive", "v3", credentials=get_credentials())
+                    pasta = svc.files().list(q="name='01_Extratos_Brutos' and trashed=false").execute()["files"][0]["id"]
+                    arq = svc.files().list(q=f"'{pasta}' in parents and trashed=false").execute()["files"][0]
+                    fh = io.BytesIO()
+                    dl = MediaIoBaseDownload(fh, svc.files().get_media(fileId=arq["id"]))
+                    done = False
+                    while not done:
+                        _, done = dl.next_chunk()
+                    fh.seek(0)
+                    with pdfplumber.open(fh) as pdf:
+                        palavras = pdf.pages[0].extract_words()[:35]
+                        st.code("\n".join([f"x={round(w['x0'])} | y={round(w['top'])} | {w['text']}" for w in palavras]))
+                else:
+                    st.success(f"Base atualizada! {len(df_sinc)} transações consolidadas.")
+                    st.rerun()
             except Exception as e:
                 st.error(f"Erro ao sincronizar: {e}")
-
 
     with st.expander("Ou enviar PDF manualmente"):
         up_files = st.file_uploader("Extratos MP (.pdf)", type=["pdf"], accept_multiple_files=True)
