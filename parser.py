@@ -4,12 +4,10 @@ import pandas as pd
 import pdfplumber
 
 def normalizar_texto(texto: str) -> str:
-    """Remove acentos, quebras de linha e coloca em minúsculo para facilitar o match."""
     texto = str(texto).replace("\n", " ")
     texto = unicodedata.normalize("NFKD", texto).encode("ASCII", "ignore").decode("ASCII")
     return re.sub(r"\s+", " ", texto).strip().lower()
 
-# Regras ordenadas por prioridade (do mais específico para o mais genérico)
 REGRAS_CATEGORIAS = [
     ("Estorno / Cancelado", ["cancelado", "reembolso de pix", "reembolso de transferencia"]),
     ("Movimentação Interna", [
@@ -64,38 +62,36 @@ def converter_valor_br(valor_str: str) -> float:
     return float(limpo)
 
 def carregar_extrato_mp(arquivo) -> pd.DataFrame:
-    """Lê o PDF do Extrato de Conta do Mercado Pago e retorna um DataFrame estruturado."""
-    registros = []
-    # Regex para capturar: DD-MM-AAAA | Descrição | ID numérico | R$ (-)X.XXX,XX | R$ X.XXX,XX
-    padrao_linha = re.compile(
-        r"^(\d{2}-\d{2}-\d{4})\s+(.+?)\s+(\d{10,15})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)$"
+    """Extrai movimentações dos PDFs do Mercado Pago mesmo com quebras irregulares de linha."""
+    texto_completo = []
+    with pdfplumber.open(arquivo) as pdf:
+        for pagina in pdf.pages:
+            t = pagina.extract_text() or ""
+            for linha in t.split("\n"):
+                l = linha.strip()
+                if not l or l.startswith(("EXTRATO DE CONTA", "CPF/CNPJ", "Periodo:", "Saidas:", "DETALHE DOS MOVIMENTOS", "Data Descrição", "Data Data Descrição", "Saldo final:")):
+                    continue
+                if re.match(r"^\d+/\d+$", l):
+                    continue
+                texto_completo.append(l)
+
+    bloco_unico = " ".join(texto_completo)
+
+    # Captura: Data (DD-MM-AAAA) + qualquer texto até encontrar ID (10-15 dígitos) + Valor + Saldo
+    padrao_transacao = re.compile(
+        r"(\d{2}-\d{2}-\d{4})\s+(.*?)\s+(\d{10,15})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)"
     )
 
-    with pdfplumber.open(arquivo) as pdf:
-        buffer_linha = ""
-        for pagina in pdf.pages:
-            texto = pagina.extract_text() or ""
-            for linha in texto.split("\n"):
-                linha = linha.strip()
-                # Ignora cabeçalhos e rodapés do PDF
-                if not linha or linha.startswith(("EXTRATO DE CONTA", "CPF/CNPJ", "Periodo:", "Saidas:", "DETALHE DOS MOVIMENTOS", "Data Descrição", "Saldo final:")):
-                    continue
-                if re.match(r"^\d+/\d+$", linha):
-                    continue
-
-                # Acumula linhas quebradas até encontrar o padrão completo com Data + ID + Valor + Saldo
-                buffer_linha = f"{buffer_linha} {linha}".strip()
-                match = padrao_linha.match(buffer_linha)
-                if match:
-                    data_str, desc, id_op, valor_str, saldo_str = match.groups()
-                    registros.append({
-                        "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
-                        "descricao": re.sub(r"\s+", " ", desc).strip(),
-                        "id_operacao": id_op,
-                        "valor": converter_valor_br(valor_str),
-                        "saldo": converter_valor_br(saldo_str)
-                    })
-                    buffer_linha = ""
+    registros = []
+    for match in padrao_transacao.finditer(bloco_unico):
+        data_str, desc, id_op, valor_str, saldo_str = match.groups()
+        registros.append({
+            "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
+            "descricao": re.sub(r"\s+", " ", desc).strip(),
+            "id_operacao": id_op,
+            "valor": converter_valor_br(valor_str),
+            "saldo": converter_valor_br(saldo_str)
+        })
 
     df = pd.DataFrame(registros)
     if df.empty:
@@ -105,7 +101,6 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
     df["valor_abs"] = df["valor"].abs()
     df["mes_ano"] = df["data"].dt.to_period("M").astype(str)
 
-    # Define o tipo contábil separando o que é fluxo real de movimentação interna
     def classificar_tipo(row):
         if row["categoria"] in ["Movimentação Interna", "Estorno / Cancelado"]:
             return "Interno / Ajuste"
@@ -113,4 +108,3 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
 
     df["tipo"] = df.apply(classificar_tipo, axis=1)
     return df
-              
