@@ -16,7 +16,6 @@ SCOPES = [
 COLUNAS_BASE = ["data", "descricao", "id_operacao", "categoria", "tipo", "valor", "valor_abs", "saldo", "mes_ano"]
 
 def get_credentials():
-    # Lê do cofre seguro do Streamlit Cloud se disponível; caso contrário, lê do arquivo local
     if "gcp_service_account" in st.secrets:
         info = dict(st.secrets["gcp_service_account"])
         return Credentials.from_service_account_info(info, scopes=SCOPES)
@@ -48,13 +47,13 @@ def salvar_base_consolidada(df: pd.DataFrame):
     df_export = df[COLUNAS_BASE].copy()
     df_export["data"] = df_export["data"].dt.strftime("%Y-%m-%d")
     df_export["id_operacao"] = df_export["id_operacao"].astype(str)
-    
+
     cabecalho = [df_export.columns.tolist()]
     linhas = df_export.fillna("").values.tolist()
     aba.update(cabecalho + linhas)
 
 def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFrame:
-    """Busca todos os PDFs na subpasta do Drive, extrai as transações e atualiza a planilha."""
+    """Lê todos os extratos CSV (e PDF) da pasta do Drive e atualiza o Google Sheets."""
     creds = get_credentials()
     drive_service = build("drive", "v3", credentials=creds)
 
@@ -64,18 +63,18 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
     ).execute()
     pastas = res_pastas.get("files", [])
     if not pastas:
-        raise FileNotFoundError(f"Pasta '{nome_subpasta}' não encontrada ou não compartilhada com o e-mail de serviço.")
+        raise FileNotFoundError(f"Pasta '{nome_subpasta}' não encontrada ou sem permissão.")
 
     pasta_id = pastas[0]["id"]
 
     res_arquivos = drive_service.files().list(
-        q=f"'{pasta_id}' in parents and mimeType = 'application/pdf' and trashed = false",
-        fields="files(id, name)"
+        q=f"'{pasta_id}' in parents and (mimeType = 'text/csv' or mimeType = 'application/pdf' or name contains '.csv') and trashed = false",
+        fields="files(id, name, mimeType)"
     ).execute()
-    arquivos_pdf = res_arquivos.get("files", [])
+    arquivos = res_arquivos.get("files", [])
 
     dfs_novos = []
-    for arq in arquivos_pdf:
+    for arq in arquivos:
         request = drive_service.files().get_media(fileId=arq["id"])
         fh = io.BytesIO()
         downloader = MediaIoBaseDownload(fh, request)
@@ -83,9 +82,9 @@ def sincronizar_pdfs_do_drive(nome_subpasta="01_Extratos_Brutos") -> pd.DataFram
         while not done:
             _, done = downloader.next_chunk()
         fh.seek(0)
-        df_pdf = carregar_extrato_mp(fh)
-        if not df_pdf.empty:
-            dfs_novos.append(df_pdf)
+        df_arq = carregar_extrato_mp(fh, nome_arquivo=arq["name"])
+        if not df_arq.empty:
+            dfs_novos.append(df_arq)
 
     df_atual = ler_base_consolidada()
 
