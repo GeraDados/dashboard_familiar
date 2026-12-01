@@ -26,6 +26,7 @@ with st.sidebar:
             except Exception as e:
                 st.error(f"Erro ao sincronizar: {e}")
 
+
     with st.expander("Ou enviar PDF manualmente"):
         up_files = st.file_uploader("Extratos MP (.pdf)", type=["pdf"], accept_multiple_files=True)
         if up_files and st.button("Processar e Salvar no Drive"):
