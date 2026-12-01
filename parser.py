@@ -58,40 +58,58 @@ def categorizar_transacao(descricao: str) -> str:
     return "Outros"
 
 def converter_valor_br(valor_str: str) -> float:
-    limpo = valor_str.replace("R$", "").replace(".", "").replace(",", ".").strip()
+    limpo = str(valor_str).replace("R$", "").replace(".", "").replace(",", ".").strip()
     return float(limpo)
 
 def carregar_extrato_mp(arquivo) -> pd.DataFrame:
-    """Extrai movimentações dos PDFs do Mercado Pago mesmo com quebras irregulares de linha."""
-    texto_completo = []
-    with pdfplumber.open(arquivo) as pdf:
-        for pagina in pdf.pages:
-            t = pagina.extract_text() or ""
-            for linha in t.split("\n"):
-                l = linha.strip()
-                if not l or l.startswith(("EXTRATO DE CONTA", "CPF/CNPJ", "Periodo:", "Saidas:", "DETALHE DOS MOVIMENTOS", "Data Descrição", "Data Data Descrição", "Saldo final:")):
-                    continue
-                if re.match(r"^\d+/\d+$", l):
-                    continue
-                texto_completo.append(l)
-
-    bloco_unico = " ".join(texto_completo)
-
-    # Captura: Data (DD-MM-AAAA) + qualquer texto até encontrar ID (10-15 dígitos) + Valor + Saldo
-    padrao_transacao = re.compile(
-        r"(\d{2}-\d{2}-\d{4})\s+(.*?)\s+(\d{10,15})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)"
-    )
-
+    """Lê os PDFs do Mercado Pago extraindo as tabelas estruturadas (ou texto como fallback)."""
     registros = []
-    for match in padrao_transacao.finditer(bloco_unico):
-        data_str, desc, id_op, valor_str, saldo_str = match.groups()
-        registros.append({
-            "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
-            "descricao": re.sub(r"\s+", " ", desc).strip(),
-            "id_operacao": id_op,
-            "valor": converter_valor_br(valor_str),
-            "saldo": converter_valor_br(saldo_str)
-        })
+
+    with pdfplumber.open(arquivo) as pdf:
+        # 1ª Tentativa: Extração tabular direta (5 colunas: Data, Descrição, ID, Valor, Saldo)
+        for pagina in pdf.pages:
+            tabelas = pagina.extract_tables() or []
+            for tabela in tabelas:
+                for linha in tabela:
+                    if not linha or len(linha) < 5:
+                        continue
+                    data_cel = str(linha[0] or "").strip()
+                    if re.match(r"^\d{2}-\d{2}-\d{4}$", data_cel):
+                        desc_cel = re.sub(r"\s+", " ", str(linha[1] or "")).strip()
+                        id_cel = re.sub(r"\D", "", str(linha[2] or ""))
+                        valor_cel = str(linha[3] or "").strip()
+                        saldo_cel = str(linha[4] or "").strip()
+                        try:
+                            registros.append({
+                                "data": pd.to_datetime(data_cel, format="%d-%m-%Y"),
+                                "descricao": desc_cel,
+                                "id_operacao": id_cel,
+                                "valor": converter_valor_br(valor_cel),
+                                "saldo": converter_valor_br(saldo_cel)
+                            })
+                        except Exception:
+                            continue
+
+        # 2ª Tentativa (Fallback): Caso o PDF não tenha bordas de tabela detectáveis, usa texto corrido
+        if not registros:
+            arquivo.seek(0)
+            texto_linhas = []
+            for pagina in pdf.pages:
+                t = pagina.extract_text(layout=False) or ""
+                texto_linhas.extend(t.split("\n"))
+            bloco = " ".join(texto_linhas)
+            padrao = re.compile(
+                r"(\d{2}-\d{2}-\d{4})\s+(.*?)\s+(\d{10,16})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)"
+            )
+            for m in padrao.finditer(bloco):
+                data_str, desc, id_op, val_str, sal_str = m.groups()
+                registros.append({
+                    "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
+                    "descricao": re.sub(r"\s+", " ", desc).strip(),
+                    "id_operacao": id_op,
+                    "valor": converter_valor_br(val_str),
+                    "saldo": converter_valor_br(sal_str)
+                })
 
     df = pd.DataFrame(registros)
     if df.empty:
