@@ -4,3 +4,4 @@ plotly
 pdfplumber
 gspread
 google-auth
+google-api-python-client
