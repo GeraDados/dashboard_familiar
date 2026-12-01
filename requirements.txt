@@ -1,0 +1,6 @@
+streamlit
+pandas
+plotly
+pdfplumber
+gspread
+google-auth
