@@ -11,8 +11,8 @@ def normalizar_texto(texto: str) -> str:
 REGRAS_CATEGORIAS = [
     ("Estorno / Cancelado", ["cancelado", "reembolso de pix", "reembolso de transferencia"]),
     ("Movimentação Interna", [
-        "dinheiro reservado", "dinheiro retirado", "geraldo abilio d assuncao",
-        "venda de meli dolar", "rendimentos"
+        "dinheiro reservado", "dinheiro retirado", "reserva por gastos",
+        "geraldo abilio d assuncao", "venda de meli dolar", "rendimentos"
     ]),
     ("Transferência Familiar (Mikaela)", ["mikaela maciel"]),
     ("Receita de Aluguel", ["jr imoveis"]),
@@ -61,121 +61,9 @@ def converter_valor_br(valor_str: str) -> float:
     limpo = str(valor_str).replace("R$", "").replace(" ", "").replace(".", "").replace(",", ".").strip()
     return float(limpo)
 
-def carregar_extrato_mp(arquivo) -> pd.DataFrame:
-    """Calibra automaticamente as posições X dos cabeçalhos da tabela em cada página do PDF."""
-    registros = []
-
-    with pdfplumber.open(arquivo) as pdf:
-        for pagina in pdf.pages:
-            palavras = pagina.extract_words(keep_blank_chars=False)
-            if not palavras:
-                continue
-
-            # 1. Localiza dinamicamente a linha de cabeçalho da tabela (Data | Descrição | ID | Valor | Saldo)
-            y_cabecalho = None
-            x_desc, x_id, x_valor, x_saldo = 90, 210, 290, 355  # valores padrão de segurança
-
-            for p in palavras:
-                if p["text"] == "Descrição":
-                    y_cabecalho = p["top"]
-                    x_desc = p["x0"] - 5
-                    break
-
-            if y_cabecalho is not None:
-                for p in palavras:
-                    if abs(p["top"] - y_cabecalho) <= 4:
-                        if p["text"] == "ID":
-                            x_id = p["x0"] - 5
-                        elif p["text"] == "Valor":
-                            x_valor = p["x0"] - 10
-                        elif p["text"] == "Saldo":
-                            x_saldo = p["x0"] - 10
-                y_inicio = y_cabecalho + 6
-            else:
-                y_inicio = 165
-
-            # 2. Agrupa palavras abaixo do cabeçalho em linhas visuais
-            linhas_visuais = []
-            for p in sorted(palavras, key=lambda w: (round(w["top"] / 3), w["x0"])):
-                if p["top"] <= y_inicio:
-                    continue
-                if not linhas_visuais or abs(p["top"] - linhas_visuais[-1]["top"]) > 3.5:
-                    linhas_visuais.append({"top": p["top"], "itens": [p]})
-                else:
-                    linhas_visuais[-1]["itens"].append(p)
-
-            # 3. Classifica cada palavra na coluna exata usando os limites calibrados
-            linhas_estruturadas = []
-            for lv in linhas_visuais:
-                cols = {"data": [], "desc": [], "id": [], "valor": [], "saldo": []}
-                for w in sorted(lv["itens"], key=lambda x: x["x0"]):
-                    x = w["x0"]
-                    txt = w["text"]
-                    if x < x_desc:
-                        cols["data"].append(txt)
-                    elif x < x_id:
-                        cols["desc"].append(txt)
-                    elif x < x_valor:
-                        cols["id"].append(txt)
-                    elif x < x_saldo:
-                        cols["valor"].append(txt)
-                    else:
-                        cols["saldo"].append(txt)
-
-                data_str = " ".join(cols["data"]).strip()
-                desc_str = " ".join(cols["desc"]).strip()
-                id_str = re.sub(r"\D", "", "".join(cols["id"]))
-                val_str = "".join(cols["valor"]).strip()
-                sal_str = "".join(cols["saldo"]).strip()
-
-                if re.match(r"^\d+/\d+$", data_str) or "Saldo final:" in desc_str or "Saldo final:" in data_str:
-                    continue
-
-                linhas_estruturadas.append({
-                    "data": data_str,
-                    "desc": desc_str,
-                    "id": id_str,
-                    "valor": val_str,
-                    "saldo": sal_str
-                })
-
-            # 4. Reconstrói cada transação ancorada pelo ID da operação e Valor
-            for idx, item in enumerate(linhas_estruturadas):
-                if len(item["id"]) >= 10 and "R$" in item["valor"]:
-                    data_encontrada = item["data"]
-                    if not re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
-                        for offset in (-1, 1, -2):
-                            viz = idx + offset
-                            if 0 <= viz < len(linhas_estruturadas) and re.match(r"^\d{2}-\d{2}-\d{4}$", linhas_estruturadas[viz]["data"]):
-                                data_encontrada = linhas_estruturadas[viz]["data"]
-                                break
-
-                    partes_desc = []
-                    if idx - 1 >= 0 and not linhas_estruturadas[idx - 1]["id"] and linhas_estruturadas[idx - 1]["desc"]:
-                        partes_desc.append(linhas_estruturadas[idx - 1]["desc"])
-                    if item["desc"]:
-                        partes_desc.append(item["desc"])
-                    if idx + 1 < len(linhas_estruturadas) and not linhas_estruturadas[idx + 1]["id"] and linhas_estruturadas[idx + 1]["desc"]:
-                        partes_desc.append(linhas_estruturadas[idx + 1]["desc"])
-
-                    desc_completa = re.sub(r"\s+", " ", " ".join(partes_desc)).strip()
-
-                    if re.match(r"^\d{2}-\d{2}-\d{4}$", data_encontrada):
-                        try:
-                            registros.append({
-                                "data": pd.to_datetime(data_encontrada, format="%d-%m-%Y"),
-                                "descricao": desc_completa,
-                                "id_operacao": item["id"],
-                                "valor": converter_valor_br(item["valor"]),
-                                "saldo": converter_valor_br(item["saldo"]) if "R$" in item["saldo"] else 0.0
-                            })
-                        except Exception:
-                            continue
-
-    df = pd.DataFrame(registros)
+def finalizar_dataframe(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty:
         return df
-
     df["categoria"] = df["descricao"].apply(categorizar_transacao)
     df["valor_abs"] = df["valor"].abs()
     df["mes_ano"] = df["data"].dt.to_period("M").astype(str)
@@ -187,3 +75,45 @@ def carregar_extrato_mp(arquivo) -> pd.DataFrame:
 
     df["tipo"] = df.apply(classificar_tipo, axis=1)
     return df
+
+def carregar_extrato_csv(arquivo) -> pd.DataFrame:
+    """Lê o arquivo CSV nativo exportado pelo Mercado Pago."""
+    if hasattr(arquivo, "seek"):
+        arquivo.seek(0)
+    df_raw = pd.read_csv(arquivo, sep=";", skiprows=3, dtype={"REFERENCE_ID": str})
+    df_raw = df_raw.dropna(subset=["RELEASE_DATE", "REFERENCE_ID", "TRANSACTION_NET_AMOUNT"])
+
+    df = pd.DataFrame({
+        "data": pd.to_datetime(df_raw["RELEASE_DATE"].str.strip(), format="%d-%m-%Y"),
+        "descricao": df_raw["TRANSACTION_TYPE"].astype(str).str.strip(),
+        "id_operacao": df_raw["REFERENCE_ID"].astype(str).str.strip(),
+        "valor": df_raw["TRANSACTION_NET_AMOUNT"].apply(converter_valor_br),
+        "saldo": df_raw["PARTIAL_BALANCE"].apply(converter_valor_br)
+    })
+    return finalizar_dataframe(df)
+
+def carregar_extrato_mp(arquivo, nome_arquivo: str = "") -> pd.DataFrame:
+    """Ponto de entrada unificado: processa CSV (preferencial) ou PDF."""
+    nome = (nome_arquivo or getattr(arquivo, "name", "")).lower()
+    if nome.endswith(".csv"):
+        return carregar_extrato_csv(arquivo)
+
+    registros = []
+    with pdfplumber.open(arquivo) as pdf:
+        for pagina in pdf.pages:
+            texto = pagina.extract_text() or ""
+            for linha in texto.split("\n"):
+                m = re.match(
+                    r"^(\d{2}-\d{2}-\d{4})\s+(.+?)\s+(\d{10,16})\s+R\$\s*(-?[\d\.,]+)\s+R\$\s*(-?[\d\.,]+)$",
+                    linha.strip()
+                )
+                if m:
+                    data_str, desc, id_op, val_str, sal_str = m.groups()
+                    registros.append({
+                        "data": pd.to_datetime(data_str, format="%d-%m-%Y"),
+                        "descricao": desc.strip(),
+                        "id_operacao": id_op,
+                        "valor": converter_valor_br(val_str),
+                        "saldo": converter_valor_br(sal_str)
+                    })
+    return finalizar_dataframe(pd.DataFrame(registros))
